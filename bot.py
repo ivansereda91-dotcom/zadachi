@@ -27,7 +27,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Paris"))
 MORNING_AT = dtime(*map(int, os.getenv("MORNING_AT", "08:00").split(":")))
-MORNING_WEEKENDS = os.getenv("MORNING_WEEKENDS", "1") == "1"
+MORNING_WEEKENDS = os.getenv("MORNING_WEEKENDS", "0") == "1"
 MAX_SHOWN = 40
 
 # Темы. Ключ (слева) хранится в базе — его не меняй; название (справа) можно править как угодно.
