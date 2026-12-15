@@ -27,7 +27,7 @@ TOKEN = os.environ["BOT_TOKEN"]
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").replace(" ", "").split(",") if x}
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Paris"))
 MORNING_AT = dtime(*map(int, os.getenv("MORNING_AT", "08:00").split(":")))
-MORNING_WEEKENDS = os.getenv("MORNING_WEEKENDS", "0") == "1"
+MORNING_WEEKENDS = os.getenv("MORNING_WEEKENDS", "1") == "1"
 MAX_SHOWN = 40
 
 # Темы. Ключ (слева) хранится в базе — его не меняй; название (справа) можно править как угодно.
@@ -309,7 +309,7 @@ async def start(msg: Message, state: FSMContext):
         "• <b>🔥 ASAP</b> — срочное. <b>📅 Сроки</b> — всё со сроком, ближайшее сверху.\n"
         "• В списке нажимаешь на задачу — она отмечается выполненной. "
         "Кнопка <b>✏️ Изменить</b> — поменять срок, тему или удалить.\n\n"
-        f"{days.capitalize()} в {MORNING_AT:%H:%M} пришлю сводку: просроченное, задачи на сегодня и ASAP. "
+        f"{days.capitalize()} в {MORNING_AT:%H:%M} пришлю список всех открытых задач по темам. "
         "Выключить: /morning",
         reply_markup=MENU)
 
@@ -324,7 +324,7 @@ async def morning_cmd(msg: Message):
 @router.message(Command("today"))
 async def today_cmd(msg: Message):
     text = morning_text(greet=False)
-    await msg.answer(text or "На сегодня ничего срочного: нет ни просроченного, ни задач на сегодня, ни ASAP. 🎉",
+    await msg.answer(text or "Открытых задач нет. 🎉",
                      reply_markup=summary_kb() if text else MENU)
 
 
@@ -554,35 +554,38 @@ async def after_due(msg: Message, back: str, due: str | None, cb: CallbackQuery 
 # ---------- утренняя сводка ----------
 
 def morning_text(greet: bool = True) -> str | None:
+    """Все открытые задачи по темам. Сверху — сколько просрочено и на сегодня; у задач — пометки сроков."""
     t = today()
-    due_rows = db.open_until(t)
-    late = [r for r in due_rows if r["due"] < t.isoformat()]
-    now_ = [r for r in due_rows if r["due"] == t.isoformat()]
-    asap = [r for r in db.open_in("asap") if r["id"] not in {x["id"] for x in due_rows}]
-    if not (late or now_ or asap):
+    by = {key: db.open_in(key) for key, _ in TOPICS}
+    total = sum(len(v) for v in by.values())
+    if total == 0:
         return None
+    due_rows = db.open_until(t)
+    late = sum(1 for r in due_rows if r["due"] < t.isoformat())
+    now_ = sum(1 for r in due_rows if r["due"] == t.isoformat())
 
-    def block(title, rows, show_due):
-        lines = []
-        for r in rows[:15]:
-            extra = [LABEL.get(r["topic"], r["topic"])] if r["topic"] != "asap" or show_due else []
-            if show_due and r["due"]:
-                extra.insert(0, f"{date.fromisoformat(r['due']):%d.%m}")
-            lines.append(f"• {e(r['text'])}" + (f" — <i>{e(', '.join(extra))}</i>" if extra else ""))
-        if len(rows) > 15:
-            lines.append(f"…и ещё {len(rows) - 15}")
-        return f"<b>{title}</b>\n" + "\n".join(lines)
+    head = f"☀️ <b>Доброе утро!</b> {WD[t.weekday()].capitalize()}, {t:%d.%m}.\n" if greet else ""
+    head += f"Открытых задач: {total}"
+    if late:
+        head += f" · ⚠️ просрочено: {late}"
+    if now_:
+        head += f" · ‼️ на сегодня: {now_}"
 
     parts = []
-    if late:
-        parts.append(block("⚠️ Просрочено", late, True))
-    if now_:
-        parts.append(block("‼️ На сегодня", now_, False))
-    if asap:
-        parts.append(block("🔥 ASAP", asap, False))
-    total = sum(db.counts().values())
-    head = f"☀️ <b>Доброе утро!</b> {WD[t.weekday()].capitalize()}, {t:%d.%m}.\n\n" if greet else ""
-    return head + "\n\n".join(parts) + f"\n\nВсего открытых задач: {total}."
+    for key, label in TOPICS:
+        rows = by[key]
+        if not rows:
+            continue
+        lines = []
+        for r in rows:
+            mark = f" — <i>{e(due_label(r['due']))}</i>" if r["due"] else ""
+            lines.append(f"• {e(r['text'])}{mark}")
+        parts.append(f"<b>{e(label)}</b>\n" + "\n".join(lines))
+
+    text = head + "\n\n" + "\n\n".join(parts)
+    if len(text) > 4000:  # лимит Telegram на одно сообщение
+        text = text[:3900].rsplit("\n", 1)[0] + "\n\n…список длинный, остальное — в «📋 Темы»."
+    return text
 
 
 def summary_kb():
@@ -596,7 +599,7 @@ def summary_kb():
 async def send_morning(bot: Bot):
     text = morning_text()
     if not text:
-        logging.info("Утро: срочного нет, ничего не шлю")
+        logging.info("Утро: открытых задач нет, ничего не шлю")
         return
     for uid in ALLOWED:
         if not db.morning_on(uid):
@@ -631,7 +634,7 @@ async def main():
     dp.callback_query.outer_middleware(Access())
     dp.include_router(router)
     await bot.set_my_commands([BotCommand(command="start", description="Меню и подсказка"),
-                               BotCommand(command="today", description="Что срочно сегодня"),
+                               BotCommand(command="today", description="Все открытые задачи"),
                                BotCommand(command="morning", description="Вкл/выкл утреннюю сводку"),
                                BotCommand(command="id", description="Мой ID")])
     asyncio.create_task(morning_loop(bot))
