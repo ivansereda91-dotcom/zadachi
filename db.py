@@ -73,9 +73,17 @@ def by_topic(topic: str) -> list[sqlite3.Row]:
         return list(c.execute(f"SELECT * FROM tasks WHERE topic=? ORDER BY {ORDER}", (topic,)))
 
 
-def with_due() -> list[sqlite3.Row]:
+def with_due(since: str) -> list[sqlite3.Row]:
+    """Открытые задачи со сроком и те, что отмечены сегодня (since — начало дня), чтобы галочку можно было снять."""
     with connect() as c:
-        return list(c.execute("SELECT * FROM tasks WHERE done=0 AND due IS NOT NULL ORDER BY due, id"))
+        return list(c.execute("SELECT * FROM tasks WHERE due IS NOT NULL AND (done=0 OR done_at>=?) "
+                              "ORDER BY done, due, id", (since,)))
+
+
+def all_today(since: str) -> list[sqlite3.Row]:
+    """Все открытые задачи и выполненные сегодня."""
+    with connect() as c:
+        return list(c.execute(f"SELECT * FROM tasks WHERE done=0 OR done_at>=? ORDER BY {ORDER}", (since,)))
 
 
 def open_until(day: date) -> list[sqlite3.Row]:
