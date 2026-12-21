@@ -48,11 +48,12 @@ TOPICS = [
 LABEL = dict(TOPICS)
 WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
-B_TOPICS, B_ADD, B_ASAP, B_DUE = "📋 Темы", "➕ Задача", "🔥 ASAP", "📅 Сроки"
-MENU_TEXTS = {B_TOPICS, B_ADD, B_ASAP, B_DUE}
+B_TOPICS, B_ADD, B_ASAP, B_DUE, B_ALL = "📋 Темы", "➕ Задача", "🔥 ASAP", "📅 Сроки", "🗒 Все задачи"
+MENU_TEXTS = {B_TOPICS, B_ADD, B_ASAP, B_DUE, B_ALL}
 MENU = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=B_TOPICS), KeyboardButton(text=B_ADD)],
-              [KeyboardButton(text=B_ASAP), KeyboardButton(text=B_DUE)]],
+              [KeyboardButton(text=B_ASAP), KeyboardButton(text=B_DUE)],
+              [KeyboardButton(text=B_ALL)]],
     resize_keyboard=True,
     is_persistent=True,
     input_field_placeholder="Напиши задачу",
@@ -184,20 +185,39 @@ def topics_kb(prefix: str = "v", suffix: str = ":n"):
     return kb.as_markup()
 
 
+TOPIC_ORDER = {k: n for n, (k, _) in enumerate(TOPICS)}
+
+
+def day_start() -> str:
+    """Полночь по Ницце во времени сервера: done_at пишется по часам сервера."""
+    return datetime.combine(today(), dtime(0, 0), TZ).astimezone().replace(tzinfo=None).isoformat(timespec="seconds")
+
+
 def rows_for(ctx: str):
-    return db.with_due() if ctx == "due" else db.by_topic(ctx)
+    """ctx: ключ темы, «due» — все со сроком, «all» — все задачи. В «due» и «all» видны и отмеченные сегодня."""
+    if ctx == "due":
+        return db.with_due(day_start())
+    if ctx == "all":
+        rows = db.all_today(day_start())
+        return sorted(rows, key=lambda r: (TOPIC_ORDER.get(r["topic"], 99), r["done"]))
+    return db.by_topic(ctx)
 
 
 def view_text(ctx: str, mode: str) -> str:
     rows = rows_for(ctx)
-    title = "📅 Задачи со сроком" if ctx == "due" else LABEL[ctx]
+    title = {"due": "📅 Задачи со сроком", "all": "🗒 Все задачи"}.get(ctx) or LABEL[ctx]
     left = sum(1 for r in rows if not r["done"])
     if not rows:
-        empty = "Задач со сроком нет." if ctx == "due" else "Задач пока нет. Нажми «➕ Добавить»."
+        empty = {"due": "Задач со сроком нет.", "all": "Открытых задач нет. 🎉"}.get(ctx, "Задач пока нет. Нажми «➕ Добавить».")
         return f"<b>{e(title)}</b>\n\n{empty}"
-    s = f"<b>{e(title)}</b> · открыто {left}" + (f", сделано {len(rows) - left}" if len(rows) > left else "")
+    done_word = "сделано сегодня" if ctx in ("due", "all") else "сделано"
+    s = f"<b>{e(title)}</b> · открыто {left}" + (f", {done_word} {len(rows) - left}" if len(rows) > left else "")
     lines = []
+    topic = None
     for i, r in enumerate(rows[:MAX_SHOWN], 1):
+        if ctx == "all" and r["topic"] != topic:
+            topic = r["topic"]
+            lines.append(("\n" if lines else "") + f"<b>{e(LABEL.get(topic, topic))}</b>")
         txt = f"<s>{e(r['text'])}</s>" if r["done"] else e(r["text"])
         extra = []
         if r["due"] and not r["done"]:
@@ -206,10 +226,12 @@ def view_text(ctx: str, mode: str) -> str:
             extra.append(LABEL.get(r["topic"], r["topic"]))
         lines.append(f"{i}. {'✅' if r['done'] else '⬜'} {txt}" + (f" — <i>{e(', '.join(extra))}</i>" if extra else ""))
     s += "\n\n" + "\n".join(lines)
+    if len(s) > 3700:  # лимит Telegram — 4096 символов; режем по строкам, чтобы не порвать теги
+        s = s[:3700].rsplit("\n", 1)[0] + "\n…"
     if len(rows) > MAX_SHOWN:
         s += f"\n\nПоказаны первые {MAX_SHOWN}. Убери выполненные, чтобы увидеть остальные."
     s += ("\n\n✏️ Нажми на задачу, чтобы поменять срок, тему или удалить." if mode == "e"
-          else "\n\nНажми на задачу, чтобы отметить её выполненной.")
+          else "\n\nНажми на задачу — поставится галочка ✅. Ещё раз — снимется.")
     return s
 
 
@@ -226,7 +248,7 @@ def view_kb(ctx: str, mode: str):
         kb.row(InlineKeyboardButton(text="↩️ Готово", callback_data=f"v:{ctx}:n"))
         return kb.as_markup()
     row1 = []
-    if ctx != "due":
+    if ctx not in ("due", "all"):
         row1.append(InlineKeyboardButton(text="➕ Добавить", callback_data=f"a:{ctx}"))
         if any(r["done"] for r in rows):
             row1.append(InlineKeyboardButton(text="🧹 Убрать выполненные", callback_data=f"cl:{ctx}"))
@@ -307,9 +329,10 @@ async def start(msg: Message, state: FSMContext):
         "• Или просто напиши текст — я спрошу, в какую тему.\n"
         "• <b>📋 Темы</b> — все темы с числом открытых задач.\n"
         "• <b>🔥 ASAP</b> — срочное. <b>📅 Сроки</b> — всё со сроком, ближайшее сверху.\n"
-        "• В списке нажимаешь на задачу — она отмечается выполненной. "
+        "• <b>🗒 Все задачи</b> — всё открытое сразу, по темам.\n"
+        "• В любом списке нажимаешь на задачу — ставится галочка ✅, ещё раз — снимается. "
         "Кнопка <b>✏️ Изменить</b> — поменять срок, тему или удалить.\n\n"
-        f"{days.capitalize()} в {MORNING_AT:%H:%M} пришлю список всех открытых задач по темам. "
+        f"{days.capitalize()} в {MORNING_AT:%H:%M} пришлю список всех открытых задач по темам — с галочками. "
         "Выключить: /morning",
         reply_markup=MENU)
 
@@ -323,9 +346,7 @@ async def morning_cmd(msg: Message):
 
 @router.message(Command("today"))
 async def today_cmd(msg: Message):
-    text = morning_text(greet=False)
-    await msg.answer(text or "Открытых задач нет. 🎉",
-                     reply_markup=summary_kb() if text else MENU)
+    await show_view(msg, "all")
 
 
 @router.message(Command("id"))
@@ -349,6 +370,12 @@ async def open_asap(msg: Message, state: FSMContext):
 async def open_due(msg: Message, state: FSMContext):
     await state.set_state(None)
     await show_view(msg, "due")
+
+
+@router.message(F.text == B_ALL)
+async def open_all(msg: Message, state: FSMContext):
+    await state.set_state(None)
+    await show_view(msg, "all")
 
 
 @router.message(F.text == B_ADD)
@@ -553,59 +580,17 @@ async def after_due(msg: Message, back: str, due: str | None, cb: CallbackQuery 
 
 # ---------- утренняя сводка ----------
 
-def morning_text(greet: bool = True) -> str | None:
-    """Все открытые задачи по темам. Сверху — сколько просрочено и на сегодня; у задач — пометки сроков."""
-    t = today()
-    by = {key: db.open_in(key) for key, _ in TOPICS}
-    total = sum(len(v) for v in by.values())
-    if total == 0:
-        return None
-    due_rows = db.open_until(t)
-    late = sum(1 for r in due_rows if r["due"] < t.isoformat())
-    now_ = sum(1 for r in due_rows if r["due"] == t.isoformat())
-
-    head = f"☀️ <b>Доброе утро!</b> {WD[t.weekday()].capitalize()}, {t:%d.%m}.\n" if greet else ""
-    head += f"Открытых задач: {total}"
-    if late:
-        head += f" · ⚠️ просрочено: {late}"
-    if now_:
-        head += f" · ‼️ на сегодня: {now_}"
-
-    parts = []
-    for key, label in TOPICS:
-        rows = by[key]
-        if not rows:
-            continue
-        lines = []
-        for r in rows:
-            mark = f" — <i>{e(due_label(r['due']))}</i>" if r["due"] else ""
-            lines.append(f"• {e(r['text'])}{mark}")
-        parts.append(f"<b>{e(label)}</b>\n" + "\n".join(lines))
-
-    text = head + "\n\n" + "\n\n".join(parts)
-    if len(text) > 4000:  # лимит Telegram на одно сообщение
-        text = text[:3900].rsplit("\n", 1)[0] + "\n\n…список длинный, остальное — в «📋 Темы»."
-    return text
-
-
-def summary_kb():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="🔥 ASAP", callback_data="v:asap:n")
-    kb.button(text="📅 Сроки", callback_data="v:due:n")
-    kb.button(text="📋 Темы", callback_data="T")
-    return kb.as_markup()
-
-
 async def send_morning(bot: Bot):
-    text = morning_text()
-    if not text:
+    if not db.counts():
         logging.info("Утро: открытых задач нет, ничего не шлю")
         return
+    t = today()
+    text = f"☀️ <b>Доброе утро!</b> {WD[t.weekday()].capitalize()}, {t:%d.%m}.\n\n" + view_text("all", "n")
     for uid in ALLOWED:
         if not db.morning_on(uid):
             continue
         try:
-            await bot.send_message(uid, text, reply_markup=summary_kb())
+            await bot.send_message(uid, text, reply_markup=view_kb("all", "n"))
         except Exception as ex:  # noqa: BLE001 — ещё не нажала Start или заблокировала бота
             logging.info("Не отправил сводку %s: %s", uid, ex)
 
@@ -634,7 +619,7 @@ async def main():
     dp.callback_query.outer_middleware(Access())
     dp.include_router(router)
     await bot.set_my_commands([BotCommand(command="start", description="Меню и подсказка"),
-                               BotCommand(command="today", description="Все открытые задачи"),
+                               BotCommand(command="today", description="Все задачи с галочками"),
                                BotCommand(command="morning", description="Вкл/выкл утреннюю сводку"),
                                BotCommand(command="id", description="Мой ID")])
     asyncio.create_task(morning_loop(bot))
